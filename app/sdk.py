@@ -10,6 +10,19 @@ from .errors import Rejected, bad, upstream_object
 from .sse import final_text
 
 
+def _conversation_id(obj):
+    data = obj["data"]
+    values = [value for value in (data.get("id"), data.get("session_id"))
+              if value not in (None, "")]
+    if not values:
+        raise bad()
+    sid = values[0]
+    if (not isinstance(sid, str) or not sid.isprintable() or sid != sid.strip()
+            or any(value != sid for value in values) or obj.get("session_id") not in (None, "", sid)):
+        raise bad()
+    return sid
+
+
 @dataclass(frozen=True, repr=False)
 class Ticket:
     value: str
@@ -109,11 +122,7 @@ class SDK:
                 if res is None:
                     continue
                 obj = await self._data(res)
-            data = obj["data"]
-            sid = data.get("id", data.get("session_id"))
-            if (not isinstance(sid, str) or not sid.strip() or not sid.isprintable()
-                    or data.get("session_id", sid) != sid or obj.get("session_id", sid) != sid):
-                raise bad()
+            sid = _conversation_id(obj)
             break
         else:
             raise Rejected(502, "AIOS_ACCESS_DENIED")
