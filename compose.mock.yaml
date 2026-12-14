@@ -1,0 +1,57 @@
+services:
+  mock-aios:
+    build:
+      context: ./mock_aios
+      network: none
+    read_only: true
+    environment:
+      TEST_CONTROL: "${TEST_CONTROL:?}"
+      TEST_SDK: "${TEST_SDK:?}"
+    volumes:
+      - ${TEST_PKI:?}/server.crt:/server.crt:ro
+      - ${TEST_PKI:?}/server.key:/server.key:ro
+      - ${TEST_PKI:?}/ca.crt:/ca.crt:ro
+    networks:
+      isolated:
+        aliases: [wrong-name]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx,ssl; httpx.get('https://mock-aios:8443/health/live',verify=ssl.create_default_context(cafile='/ca.crt'),trust_env=False,timeout=2).raise_for_status()"]
+      interval: 5s
+      timeout: 4s
+      retries: 5
+  adapter:
+    image: aios-adapter:1.0.0
+    pull_policy: never
+    read_only: true
+    healthcheck:
+      interval: 2s
+    environment:
+      AIOS_HOST: "${TEST_ORIGIN:?}"
+      AIOS_CA_FILE: /ca.crt
+      AIOS_CLIENT_KEY: "${TEST_CLIENT:?}"
+      AIOS_SDK_API_KEY: "${TEST_SDK:?}"
+      AIOS_ASSISTANT_ID: mock-assistant
+      AIOS_EXTERNAL_USER_ID: mock-identity
+      AIOS_MAX_CONCURRENCY: "${TEST_LIMIT:?}"
+      AIOS_TIMEOUT_SECONDS: "10"
+    volumes:
+      - ${TEST_PKI:?}/ca.crt:/ca.crt:ro
+    networks: [isolated]
+  checks:
+    image: aios-adapter:1.0.0
+    pull_policy: never
+    read_only: true
+    profiles: [test]
+    environment:
+      TEST_CLIENT: "${TEST_CLIENT:?}"
+      TEST_CONTROL: "${TEST_CONTROL:?}"
+    volumes:
+      - ./tests/mock_checks.py:/checks.py:ro
+      - ${TEST_PKI:?}/ca.crt:/ca.crt:ro
+    entrypoint: ["python", "/checks.py"]
+    healthcheck:
+      disable: true
+    networks: [isolated]
+networks:
+  isolated:
+    internal: true
