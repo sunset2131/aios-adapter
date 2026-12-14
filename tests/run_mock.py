@@ -7,6 +7,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,6 +15,31 @@ IMAGE = "aios-adapter:1.0.0"
 ORIGIN = "https://mock-aios:8443"
 FAULTS = {"certificate": "https://wrong-name:8443", "dns": "https://missing-aios.invalid.:8443",
           "refused": "https://127.0.0.1:9"}
+# Keep the expected inventory independent of the code driving the test cases.
+SCENARIOS = {
+    "matrix": Counter("""
+        health key target query purpose encoding control large concurrency-2
+        conversation401 chat401 exchange503 nottl nottl afterdone
+        classification extract scoring asset_summary milestone_summary handover_prefill probe
+        partial broken error tool mismatch assistant redirect rate unavailable heartbeat denied
+    """.split()) + Counter(normal=13),
+    "restart-mock": Counter(health=1, normal=2),
+    "limit": Counter(["health", "concurrency-1", "normal"]),
+    **{name: Counter(health=1, normal=1) for name in ("certificate", "dns", "refused", "recover")},
+}
+REQUESTS = {"matrix": 50, "restart-mock": 4, "limit": 5,
+            "certificate": 3, "dns": 3, "refused": 3, "recover": 3}
+
+
+def check_coverage(case, names, requests, logs):
+    assert Counter(names) == SCENARIOS[case], f"incomplete scenario inventory: {case}"
+    assert len(requests) == REQUESTS[case], f"incorrect request count: {case}"
+    for rid, status, code in requests:
+        assert re.fullmatch("[0-9a-f]{32}", rid)
+        assert logs.count(f"id={rid} ") == 1
+        assert logs.count(f"id={rid} status={status} code={code}") == 1
+
+
 # Run in the adapter's network namespace with its actual trust bundle. No SDK credentials.
 CLASSIFY = """
 import os, socket, ssl, sys
@@ -70,6 +96,7 @@ def exercise(folder, identity):
     project = "aios-check-" + secrets.token_hex(6)
     keys = {k: secrets.token_hex(32) for k in ("TEST_SDK", "TEST_CLIENT", "TEST_CONTROL")}
     env = {**os.environ, **keys, "TEST_PKI": str(folder), "TEST_ORIGIN": ORIGIN, "TEST_LIMIT": "2"}
+    env.pop("COMPOSE_PROFILES", None)
     empty = folder / "empty.env"
     empty.touch()
     forbidden = [*keys.values(), "mock-ticket-", "mock-session-", "mock-wrong", "mock-inbound",
@@ -108,13 +135,13 @@ def exercise(folder, identity):
         lines = output.splitlines()
         assert lines[-1].startswith("TRACE ")
         trace = json.loads(lines[-1][6:])
-        assert len(trace["requests"]) >= 3 and re.fullmatch("[0-9a-f]{16}", trace["boot"])
-        for rid, status, code in trace["requests"]:
-            assert re.fullmatch("[0-9a-f]{32}", rid) and rid not in seen
+        assert re.fullmatch("[0-9a-f]{16}", trace["boot"])
+        check_coverage(case, [line.split()[1] for line in lines[:-1]], trace["requests"], logs)
+        for rid, _, _ in trace["requests"]:
+            assert rid not in seen
             seen.add(rid)
-            assert logs.count(f"id={rid} status={status} code={code}") == 1
         for line in lines[:-1]:
-            assert re.fullmatch(r"PASS [a-z0-9-]+ expected=\([\d, ]+\) actual=\([\d, ]+\) status=\d{3}", line)
+            assert re.fullmatch(r"PASS [a-z0-9_-]+ expected=\([\d, ]+\) actual=\([\d, ]+\) status=\d{3}", line)
             print(line)
         print("PASS", case, "matched request logs", len(trace["requests"]) - 2, "plus 2 probes", flush=True)
         return trace["boot"]
@@ -148,6 +175,7 @@ def exercise(folder, identity):
             if case in FAULTS:
                 compose("exec", "-T", "adapter", "python", "-c", CLASSIFY, case)
             assert check(case) == new_boot
+        assert len(seen) == sum(REQUESTS.values()) == 71
         print("PASS matched", len(seen), "unique request IDs including probes")
         return {boot, new_boot}
     finally:

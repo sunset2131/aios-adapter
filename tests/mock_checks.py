@@ -75,6 +75,9 @@ async def wait_state(key, value):
 
 async def finish(name, before, expected):
     after = await wait_state("active", 0)
+    # Include a short observation window after completion to catch delayed retries.
+    await asyncio.sleep(.15)
+    assert await control() == after, f"unexpected activity after {name}"
     assert before["boot"] == after["boot"] and before["epoch"] == after["epoch"]
     observed = tuple(after[k] - before[k] for k in ("exchange", "conversations", "chat"))
     assert expected == observed, f"{name}: expected {expected}, observed {observed}"
@@ -85,7 +88,7 @@ async def finish(name, before, expected):
 async def single(mode, expected, delta, **kwargs):
     before = await control(mode)
     await ask(expect=expected, **kwargs)
-    return await finish(mode, before, delta)
+    return await finish(kwargs.get("purpose", mode), before, delta)
 
 
 async def concurrent(limit):
