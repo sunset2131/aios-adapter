@@ -142,7 +142,7 @@ docker save python:3.12-slim-bookworm -o python-3.12-slim-bookworm.tar
 
 本节只记录开发自检（本机模拟栈）的运行方式与结果，不构成第七阶段放行结论：真实接口联调待现场，独立复核另行记录。
 
-- 前提（Linux amd64 本机）：Docker 和支持 `up --wait` 的 Compose 插件（实测 v5.6.0）；宿主 Python 3.12（脚本仅标准库，勿加 `-O` 运行，脚本要求断言开启）；`openssl` 命令行；已预装本地镜像 `aios-adapter:1.0.0`（脚本核对 `linux/amd64` 与镜像 ID，`mock-aios`/`checks` 容器同样以该镜像为基，全程无需拉取任何镜像）。
+- 前提（Linux amd64 本机）：Docker 和支持 `up --wait` 的 Compose 插件（实测 v5.6.0）；宿主 Python 3.12（脚本仅标准库，勿加 `-O` 运行，脚本要求断言开启）；`openssl` 命令行；已预装本地镜像 `aios-adapter:1.0.0`（脚本核对 `linux/amd64`，镜像 ID 经 `--expected-id` 时比对，`mock-aios`/`checks` 容器同样以该镜像为基，全程无需拉取任何镜像）。
 - 无需真实密钥：三把 `TEST_*` 密钥每轮随机生成，TLS 证书由脚本用 OpenSSL 临时签发（1 天有效期，容器仅挂载单个证书文件，CA 私钥留在宿主临时目录）；compose 使用空 env-file，不读仓库 `.env`。
 - 隔离：三个容器只接 internal 网络、不发布端口、根文件系统只读；项目名随机 `aios-check-<hex>`，证书置于临时目录。
 - 运行（适配器仓库根）：
@@ -151,15 +151,17 @@ docker save python:3.12-slim-bookworm -o python-3.12-slim-bookworm.tar
 python3 tests/run_mock.py
 ```
 
-- 正常输出：`RUN <用例>` 与 `Recreating adapter for <场景>` 过程行；每个场景一行 `PASS <场景> expected=(…) actual=(…)`，括号内三元组顺序固定为 换票→建会话→chat，是该场景相对上一状态的增量（冷启动单次 1,1,1、票据有效时 0,1,1；并发单飞 1,N,N；建会话 401 重试 1,2,1；chat 401 不重放 0,1,1；业务拒绝 0,1,0；DNS/证书/拒连 0,0,0）；每个用例末行 `PASS <用例> matched request logs <n>`；最后一行 `PASS temporary stack and certificates removed, production image unchanged <镜像ID>`，退出码 0。
-- 实测：最终脚本（`0107894` 引入，四个模拟栈文件其后未再改动）连续运行两轮全部通过；每轮业务请求日志 39 条按请求 ID 一一对应——矩阵 30、mock 重启 2、并发限额 3、证书/DNS/拒连/恢复各 1；每个 ID 在适配器日志恰好出现一次（`id=… status=… code=…`）且与断言的状态码/错误码一致。
+- 参数可选：`--rounds` 仅接受 `1` 或 `2`（缺省 1 轮）；`--expected-id sha256:…` 与本地镜像 ID 比对（ID 由 `docker image inspect` 现场读取，脚本不硬编码）。未知参数、镜像 ID 不符、断言被关闭（如 `python -O`）均拒绝并以非零退出。
+- 先行自检：每次执行先运行一次 `tests/mock_contract.py`（以生产镜像启动一次性断网只读容器，进程内 ASGI 直连 mock 应用，不建网络连接，不随轮次重复），核查 mock 自身信任边界：SDK 密钥冒用控制密钥或 API+控制密钥同发 `/control` 一律 403，错误 API 密钥换票 401、无效 SDK 票据建会话 401，票据 B 访问票据 A 的会话返回 400，A 仍可使用该会话（正确会话 chat 恰一次，`consumed == 1`，重复 chat 400），两次换票票据必不同；输出 `PASS isolated mock credential and session checks`。
+- 正常输出：`RUN <用例>` 与 `Recreating adapter for <场景>` 过程行；每个场景一行 `PASS <场景> expected=(…) actual=(…) status=<三位响应码>`，括号内三元组顺序固定为 换票→建会话→chat，是该场景相对上一状态的增量（冷启动单次 1,1,1、票据有效时 0,1,1；并发单飞 1,N,N；建会话 401 重试 1,2,1；chat 401 不重放 0,1,1；业务拒绝 0,1,0；换票 503 1,0,0；DNS/证书/拒连 0,0,0），`status=` 为该场景末次请求的响应码；每个用例末行 `PASS <用例> matched request logs <业务条数> plus 2 probes`（2 条为该用例开头的 live/ready 健康探针）；每轮末尾依次 `PASS matched 71 unique request IDs including probes`、`PASS cleanup: containers networks volumes images`、`PASS temporary stack and certificates removed, production image unchanged <镜像ID>`，退出码 0。
+- 实测（`e225eac` 和加固后的 `115cfc5` 各验证两轮，加固版在宿主设置 `COMPOSE_PROFILES=test` 后运行）：`python3 tests/run_mock.py --rounds 2 --expected-id sha256:f1fbbb42b70312ab537c0f79a7fe8a21ccaecc0b4c192159d13b7a77950f031d` 连跑两轮全部通过；每轮 57 条业务请求按 ID 一一对应——矩阵 48、mock 重启 2、并发限额 3、证书/DNS/拒连/恢复各 1，矩阵覆盖全部七种 `X-AI-Purpose`（classification、extract、scoring、asset_summary、milestone_summary、handover_prefill、probe）；另有健康探针 14 条（每用例开头 live/ready 各 1，7 用例合计），每轮共 71 个唯一日志 ID；每个 ID 在适配器日志恰好出现一次（`id=… status=… code=…`）且与断言的状态码/错误码一致；两轮临时资源均清理成功、镜像 ID 前后不变。
 - `partial` 返回 502 `AIOS_BAD_RESPONSE`。HTTP 传输正常结束，但事件流缺少独立的 `done`。
 - `broken` 返回 502 `AIOS_UNAVAILABLE`。模拟服务在 HTTP 分块传输结束前主动断开，`mock-aios` 日志应出现 `intentional test stream interruption`，`adapter` 日志不得出现 `Traceback`。两种场景都必须只发一次 chat，不交付部分文本。
-- 固定镜像与临时资源：compose 固定 `image: aios-adapter:1.0.0`、`pull_policy: never`，结束时核对镜像 ID 未变；清理执行 `down --volumes --rmi local --remove-orphans` 并断言无残留容器/网络/卷、临时目录已删除。
+- 固定镜像与临时资源：compose 固定 `image: aios-adapter:1.0.0`、`pull_policy: never`；每轮结束清理执行 `down --volumes --rmi local --remove-orphans --timeout 3`，并断言按项目标签无残留容器/网络/卷/镜像、镜像 ID 与运行前一致、临时目录已删除；失败打印 `FAIL cleanup or image check <项目名> <缺失项>` 并以非零退出。
 - 故障排查：镜像缺失或平台不符——`docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' aios-adapter:1.0.0`，确认 `linux/amd64`，否则先按「测试」节构建并贴标；缺 `docker compose` 插件或宿主 `openssl`/`python3`——补齐；`up --wait` 35 秒超时——查容器状态与日志（注意脱敏）；检查失败只报 `mock_checks.py` 行号，按行号看对应断言。
 - 脱敏反馈只提供场景名、计数、状态码与失败行号。不要外发配置、密钥、票据或原始日志。
-- 负例验证：曾以临时副本把一处预期计数故意改错一次，脚本按预期非零退出且清理通过（仓库内文件未改动）。
-- 边界：模拟栈文件（`tests/run_mock.py`、`tests/mock_checks.py`、`compose.mock.yaml`、`mock_aios/`）不进交付镜像；mock 上游与真实 AIOS 的字段一致性、真实接口联调待现场验证；独立复核另行记录。
+- 负例验证：曾以临时副本把 health 场景的上游期望从 0 故意改为 1，另在临时副本中移除 `tool` 场景。两次都以非零状态退出并完成清理。`115cfc5` 会核对场景名及出现次数、每组请求数和每个请求 ID 的唯一性。每个场景结束后再观察 150 毫秒，确认上游计数保持稳定。
+- 边界：模拟栈文件（`tests/run_mock.py`、`tests/mock_checks.py`、`tests/mock_contract.py`、`compose.mock.yaml`、`mock_aios/`）不进交付镜像；24 项正式单测另计（「测试」节）；独立复核另行记录；真实接口联调未进行（现场联调是上线条件），mock 上游与真实 AIOS 的字段一致性待现场验证。
 
 ### 自动清理失败时
 
