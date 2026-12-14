@@ -1,0 +1,138 @@
+# aios-adapter（`11-aios-adapter`）
+
+纳管材料预审平台 GOC 分支 R3 第六阶段的 AIOS 适配服务：平台后端是唯一业务调用方，本服务是唯一持有现场 AIOS SDK 凭据与出站连接的组件。
+
+- 规范来源：平台仓库 `../1-Regulatory_review` 的[设计计划第 4 节 · AIOS 适配契约](../1-Regulatory_review/docs/superpowers/specs/2026-12-14-goc-r3-design.md)与[第六阶段执行与验收方案](../1-Regulatory_review/docs/superpowers/plans/2026-12-14-goc-phase6.md)；对照参考客户端 system-management-capabilities `217b5be` 的 `backend/services/aios_client.py` 逐项修正（修正清单见平台方案第六节）。
+- 基线：平台 `GOC@2733217` 为 R3 记录的历史基线；阶段前平台功能代码止于 `818e45f`，平台测试提交至 `7cab3dc`。本仓库独立提交，不包含平台代码，无生产凭据。
+- 状态：契约测试先行、实现随后落库（本文对应 `f29cf67`、`8b732ed`）。主负责人已实测：本地开发自测（平台测试环境 Python 3.11 虚拟环境，21 项 `unittest`）、离线 Docker 构建、隔离镜像检查、容器内测试、同镜像 wheels 离线依赖校验（17 项）、平台类型兼容校验与额外合成测试（非正式单测）均通过（见「测试」「镜像」节）。第七阶段模拟栈（`mock_aios/`、`compose.mock.yaml`）与现场真实联调未完成，首发标签 `aios-adapter:1.0.0` 尚未贴标，阶段 6 复核进行中；本 README 不作为放行依据。首次运行测试失败的原因是当时 `app/` 尚未创建，实现补齐后通过。
+
+## 边界
+
+- 无数据库、无平台用户、无会话历史；一个实例一个工作进程（`uvicorn --workers 1`），票据缓存与并发上限均按本进程计算。
+- 每次调用先建会话再 chat，严格一对一；会话不可跨用户、材料、检查项或重试复用。换票可共享，会话不可共享。
+- 不启用上游工具：不发送 `permission_mode`（参考实现的 `yolo` 不照搬）；现场须验证助手无工具、无自动执行、无跨会话记忆。
+- 响应只含最终文本：不透传上游正文、推理过程或会话 ID，不伪造 token 用量。
+- 日志只记请求 ID、状态码、错误码三项，不打印用途、阶段、耗时；不含认证头、请求正文、原始 SSE 事件、完整上游响应、票据与材料。
+
+## 配置
+
+| 变量 | 必填 | 规则 |
+| --- | --- | --- |
+| `AIOS_HOST` | 是 | 仅 HTTPS 源地址：scheme 必须 `https`，禁止凭据、路径、查询串、片段、空白与非法端口。换环境更换整套配置并重建容器，清空内存票据 |
+| `AIOS_CLIENT_KEY` | 是 | 64 位小写十六进制，部署以 `secrets.token_hex(32)` 生成；常量时间比对；不得与 SDK 密钥相同 |
+| `AIOS_SDK_API_KEY` | 是 | 可见 ASCII（1–16384 字符），仅出现在换票请求的 `X-API-Key` |
+| `AIOS_ASSISTANT_ID` | 是 | 非空、可见字符、无首尾空白；禁止自动选择助手 |
+| `AIOS_EXTERNAL_USER_ID` | 是 | 非空、可见字符、无首尾空白；服务调用身份 |
+| `AIOS_TOKEN_TTL_SECONDS` | 否 | 默认 3600，正整数 |
+| `AIOS_TIMEOUT_SECONDS` | 否 | 默认 120，正整数 |
+| `AIOS_MAX_CONCURRENCY` | 否 | 默认 1，正整数；与平台后端共用同一部署参数 |
+| `AIOS_CA_FILE` | 否 | 私有 CA 文件（只读挂载）；不可读即不就绪 |
+
+任一项缺省或非法：`/health/live` 仍 200，`/health/ready` 与业务调用 503 `CONFIG_NOT_READY`，探针零出站。
+
+## HTTP 接口
+
+平台固定访问 `http://aios-adapter:8000`；HTTP 仅限同机隔离容器网。所有响应带服务端生成的 `X-Request-ID`（不回显调用方传入值）与 `Cache-Control: no-store`。
+
+- `GET /health/live`：仅查进程，零出站。
+- `GET /health/ready`：仅查本地配置，零出站，不换票、不推理。
+- `POST /v1/chat/completions`：
+  - 头：单一 `Authorization: Bearer <AIOS_CLIENT_KEY>`（重复或错误 401 `INTERNAL_AUTH`，常量时间比对）；单值 `Content-Type: application/json`；单值 `X-AI-Purpose`，限 `classification`、`extract`、`scoring`、`asset_summary`、`milestone_summary`、`handover_prefill`、`probe`；单值正整数 `X-Timeout-Ms`（剩余毫秒）；带 `Content-Encoding`、查询串或重复头即 400。
+  - 体：≤ 2 MiB（按已收字节计，超出 413）；严格 JSON（重复键、非对象顶层、坏转义、NaN/Infinity 均拒绝）；只接受 `model="aios"`、`stream=false`、非空 `messages`，消息限 `system/user/assistant` 的 `{"role","content"}` 纯文本；地址、SDK 参数、工具、会话 ID、用户 ID 等其余字段一律拒绝。无效入站零出站。
+  - 序列化：前置固定指令声明材料仅为待审数据、禁止调用工具，消息按顺序以 JSON 数组封装为单条 `content`，逐条保留 `role` 与 `content`，边界由 JSON 转义承担。
+  - 响应：单个非流式 `chat.completion`，`choices[0]` 为 `index=0`、`finish_reason="stop"`、嵌套 `message.role="assistant"` 与 `message.content`；无 `usage` 字段。
+
+错误码（错误信封统一 `{"detail":{"code":"..."}}`）：
+
+| 状态 | code | 场景 |
+| --- | --- | --- |
+| 400 | `INVALID_REQUEST` | 入站头/体非法（含重复头、非 `application/json`、`Content-Encoding`、查询串、多余字段、非 JSON） |
+| 401 | `INTERNAL_AUTH` | Bearer 缺失、重复或常量时间比对失败 |
+| 413 | `REQUEST_TOO_LARGE` | 请求体 > 2 MiB |
+| 429 | `ADAPTER_BUSY` | 本进程在途调用已达 `AIOS_MAX_CONCURRENCY`，不排队立即拒绝 |
+| 429 | `AIOS_RATE_LIMITED` | 上游限流 429 透传 |
+| 502 | `AIOS_ACCESS_DENIED` | 换票或上游 401/403；chat 已发出后的 401 不重放 |
+| 502 | `AIOS_UNAVAILABLE` | 换票或上游网络失败 / 5xx / DNS / 证书错误 / 拒连；不重试 |
+| 502 | `AIOS_BAD_RESPONSE` | 建会话业务拒绝、ID 缺失或矛盾、助手/会话冲突、上游 3xx 不跟随、非 SSE、非 identity 编码、事件损坏或超限、缺独立 done、`reason`≠`completed`、空文本、`expires_in` 非法 |
+| 503 | `CONFIG_NOT_READY` | 配置缺项/非法、CA 不可读；探针零出站 |
+| 504 | `BUDGET_EXHAUSTED` | 预算耗尽（含读体、等锁、SSE 全程） |
+| 499 | `CLIENT_DISCONNECTED` | 客户端断开（响应不可达，日志同样仅记请求 ID、状态码、错误码） |
+| 500 | `INTERNAL_ERROR` | 未知内部异常，细节不外泄，仅记请求 ID |
+
+## 上游纪律（适配器 → 现场 AIOS）
+
+每个上游 HTTP 请求新建 `httpx.AsyncClient`（换票、建会话、chat 互不共用连接池）：TLS 校验始终开启（`AIOS_CA_FILE` 可选私有 CA）、`trust_env=False`、`follow_redirects=False`、请求间与请求内均不传递 Cookie、仅接受 identity 编码、`Accept` 按步骤区分。不设客户端级超时，超时由预算的单调时钟统一控制。
+
+1. 换票 `POST {AIOS_HOST}/api/sdk/exchange`：头 `X-API-Key`；体 `external_user_id`、`assistant_id`、`ttl_seconds` 全部取自配置，禁止取自请求。要求 HTTP 成功且 `success=true` 且 `data.sdk_token`。换票失败不重试。
+2. 建会话 `POST /api/sdk/conversations`：头 `X-Sdk-Token`；体 `{"assistant": "<AIOS_ASSISTANT_ID>"}`。要求 HTTP 成功且无业务拒绝（带 ID 时 `success=false` 也不得发起 chat）；读 `data.id` 或 `data.session_id`，缺失或同现矛盾即失败。助手列表仅用于现场诊断。
+3. chat `POST /api/sdk/chat`：头 `X-Sdk-Token`、`Accept: text/event-stream`；体仅 `session_id`、`content`，省略 `permission_mode`。
+
+## 票据与并发
+
+- 单飞换票：持锁换取，并发只产生一次换票出站；等待方共享当前换票的失败结果，不各自补发；持有方被取消时释放单飞，后续请求可重新换票。
+- 票据对象身份：缓存以票据对象为单位；401 只作废对应对象。仅建会话首次 HTTP 401 且 chat 未发出时，作废所持对象、单飞重换、重试建会话一次，整次调用最多一次换票重试；再失败 502 `AIOS_ACCESS_DENIED`。迟到的旧 401 不得作废新票据，重试直接复用当前票据。
+- chat 已发出后 401/超时/断流：不重放；chat 401 按对象身份作废缓存供后续调用重新换票，本次返回 502 `AIOS_ACCESS_DENIED`。
+- 有效期：单调时钟从换票请求发出时刻计，提前 60 秒刷新；上限为上游有效 `expires_in` 与 `AIOS_TOKEN_TTL_SECONDS` 较小值；缺 `expires_in` 或剩余 ≤ 60 秒仅本次使用、不缓存；非正整数或类型不符判换票失败。
+- 并发：达 `AIOS_MAX_CONCURRENCY` 立即 429 `ADAPTER_BUSY`，不做内部排队；换票单飞锁的等待计入预算。
+
+## 预算与取消
+
+- 截止时间 = 请求进入时刻 + min(`AIOS_TIMEOUT_SECONDS`, `X-Timeout-Ms`/1000)，单调时钟；覆盖读取请求体、等待换票单飞锁、上游调用与 SSE 读取全程。
+- 预算耗尽返回 504 `BUDGET_EXHAUSTED`；`finally` 中终止在建上游请求、关闭流、释放并发名额与连接。
+- 客户端断开：取消上游、关流、释放名额，返回 499（响应不可达，日志同样仅记请求 ID、状态码、错误码）。
+- 无入队后用户取消、无 `cancelled` 状态、无自动重试；上游是否停止计费须现场验证，不承诺。
+
+## SSE 纪律
+
+- 有界读取：单事件 256 KiB、累计响应 4 MiB、换票/建会话 JSON 响应体 256 KiB；逐块计数，超限立即失败，禁止截断当成功。
+- 解析覆盖分块 UTF-8（中文跨块）、`\r\n`、多行 data、心跳注释行；损坏事件、无冒号字段、未知字段判失败。
+- 仅拼接 `message.stream` 中 `type=text` 的 `data.text`；`metadata` 事件不产出文本，只做一致性核对。
+- 成功终点是完整 `done` 事件：以空行终结、`reason=completed`、输出非空；到达即返回并关闭流，不等对端关流。上游事件内的 `done` 类型只是内部标记，不算终点。
+- 一致性核对：`session_id` 出现即核对、缺失不判失败；`assistant_id` 非空必须与配置一致，允许为空（空值绑定有效性须现场验证后才可生产启用）。流中助手或会话冲突时，chat 已恰好发出一次，立即关流，不向下游交付任何文本。
+
+## 测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+宿主机前提：Python ≥ 3.11，且已按 `requirements.txt` 安装匹配依赖（锁定版本，如 `httpx`、`fastapi`、`pydantic`）；与隔离镜像测试分开，容器内测试不依赖宿主机 Python 与依赖。
+
+- `tests/support.py`：合成配置、模拟传输、调用计数与可控时钟注入。
+- `tests/test_contract.py`：路由与 404/405、头与体字段、无效入站零出站、错误信封、请求 ID 与 `no-store`、日志脱敏。
+- `tests/test_sdk.py`：换票与状态码映射、业务拒绝、单飞共享失败与恢复、迟到旧 401 防误清、建会话 401 一次重试、chat 401 后续重换、可控时钟验证提前刷新与过短 TTL、并发会话不共用。
+- `tests/test_sse.py`：中文跨块、心跳、metadata 空助手、拒绝矩阵、总超时 504、并发 429 与名额释放。
+- `tests/test_limits.py`：请求体 2 MiB 边界、done 到达即返回、内部 done 后不完整流失败、上游仅接受 identity 编码。
+- `tests/test_cancellation.py`：预算覆盖读体与等锁、断开 499 与关流、持有方取消可恢复、失败细节不外泄。
+- 平台类型验证（已执行通过）：平台 `ChatCompletion.model_validate` 校验单独在平台测试环境执行；本仓库只提供合成样本生成脚本 `tests/check_platform.py`（把适配器对合成请求的原始响应经管道交给平台解释器校验）；适配镜像不安装 openai、不依赖平台代码。复现命令见平台方案第九节；`goc-platform-tests:local` 为平台测试镜像、非交付物。
+- 隔离镜像验收（主负责人已实测）：`docker build --network none --platform linux/amd64 -t aios-adapter:phase6 .` 以全量离线 wheels + `python:3.12-slim-bookworm` 构建成功，测试镜像 ID `sha256:0b07025b0af18d427ede276e28bddf7d5c8e38359124a94844dbcdaf8b25bf54`；镜像内 Python 3.12.16，代码字节与工作区一致，非 root UID 10001、应用代码镜像内已置只读（根文件系统只读仅由 `docker run --read-only` 参数提供，默认运行未设只读），不含 openai 与 `tests/mock`；`docker run --rm --network none --read-only -v "$PWD/tests:/tests:ro" aios-adapter:phase6 python -m unittest discover -s /tests` 21/21 通过。
+- 同镜像离线依赖校验（主负责人已实测）：镜像内以 `--no-index --find-links=wheels` 校验 17 项锁定依赖全部通过。
+- 额外合成测试（主负责人已实测，非正式单测、不计入上述 21 项）：SSE 解析覆盖 300 种 UTF-8 跨块/CR/LF/CRLF 组合；50 路并发换票共享 1 次失败的 exchange，随后 50 路并发共享 1 次成功的 exchange，合计仅 2 次 exchange 出站。
+- 实际容器断网回环 HTTP 实测（已通过）：live/ready 探针、七用途、401/400/模拟不可达 502、21 个不同请求号、非空日志脱敏。
+- 完整命令与平台兼容校验复现命令：见平台方案第九节。
+
+## 镜像
+
+- 基础 `python:3.12-slim-bookworm`；`.dockerignore` 默认全排除，仅放行 `requirements.txt`、`app/*.py`、`wheels/*.whl`；镜像不含测试、mock、示例凭据与构建缓存（mock 属第七阶段，本仓库未引入）。
+- `requirements.txt` 全量哈希锁定；`wheels/` 为本地离线缓存（git 忽略），仅当 `wheels/` 内存在 `.whl` 时 Dockerfile 才启用 `PIP_NO_INDEX=1` 离线安装，缓存缺项（依赖不齐）构建即失败。
+- 非 root（`USER 10001:10001`）、`uvicorn --workers 1 --no-access-log --no-proxy-headers`、`HEALTHCHECK` 打本机 `/health/ready`。`Dockerfile` 的 `chmod -R a-w /srv/app` 仅把应用代码置为只读；根文件系统只读仅在 `docker run --read-only` 参数下生效，默认运行不设只读；实测均以 `--read-only` 运行（UID 10001）。本轮实测镜像标签 `aios-adapter:phase6`；`aios-adapter:1.0.0` 为首发标签，尚未贴标，首发后禁止覆盖同名标签。
+
+## 离线构建准备（开发）
+
+本仓库独立于平台仓库，以下命令在适配器仓库根目录执行。现场构建机离线时，先在联网的 Linux amd64 构建机准备 wheels 与基础镜像：
+
+```bash
+docker pull python:3.12-slim-bookworm
+docker run --rm -v "$PWD:/src" -w /src python:3.12-slim-bookworm python -m pip download --only-binary=:all: --require-hashes -r requirements.txt -d wheels
+docker save python:3.12-slim-bookworm -o python-3.12-slim-bookworm.tar
+```
+
+把源码（含 `requirements.txt`）与 `wheels/`、基础镜像 tar 带到离线构建机后 `docker load -i python-3.12-slim-bookworm.tar`，再按「测试」节命令构建。`PIP_NO_INDEX=1` 仅在 `wheels/` 内存在 `.whl` 时由 Dockerfile 启用，缓存缺项会在构建时失败；依赖全部以 `--only-binary=:all:` 下载为 `.whl`，现场最终安装无需源码构建。主负责人已实测同镜像以 `--no-index --find-links=wheels` 离线校验 17 项依赖通过（见「测试」节）。
+
+## 未决项与状态
+
+- 现场待确认：真实字段名与成功标记、`expires_in` 语义、空 `assistant_id` 样例绑定有效性、权限模式最小可用值、助手无工具与无跨会话记忆、上游限流与计费停止行为、401 语义。按设计第 7 节核对后才能生产启用。
+- 阈值均为拟定值，现场实测后调整：2 MiB / 256 KiB / 4 MiB、TTL 3600、超时 120、并发 1、提前刷新 60 秒。
+- 已实测（主负责人，详见「测试」节）：离线 Docker 构建与隔离镜像验收（容器内 21/21、镜像内容核对）、同镜像 wheels 离线依赖校验（17 项）、平台类型兼容校验、实际容器断网回环 HTTP 检测、额外合成测试（非正式单测）。
+- 未做：首发标签 `aios-adapter:1.0.0` 贴标、第七阶段模拟栈（`mock_aios/`、`compose.mock.yaml`）与真实 HTTP 故障演练、现场真实联调（最终上线条件）。
+- 阶段 6 复核进行中：本地与镜像实测通过不替代复核与联调，本文不宣称验收、不签字。
