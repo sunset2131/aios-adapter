@@ -4,7 +4,7 @@
 
 - 规范来源：平台仓库 `../1-Regulatory_review` 的[设计计划第 4 节 · AIOS 适配契约](../1-Regulatory_review/docs/superpowers/specs/2026-12-14-goc-r3-design.md)与[第六阶段执行与验收方案](../1-Regulatory_review/docs/superpowers/plans/2026-12-14-goc-phase6.md)；对照参考客户端 system-management-capabilities `217b5be` 的 `backend/services/aios_client.py` 逐项修正（修正清单见平台方案第六节）。
 - 基线：平台 `GOC@2733217` 为 R3 记录的历史基线；阶段前平台功能代码止于 `818e45f`，平台测试提交至 `7cab3dc`。本仓库独立提交，不包含平台代码，无生产凭据。
-- 状态：契约测试先行、实现随后落库（本文对应 `f29cf67`、`8b732ed`、`b43d6f9`，后者新增 `tests/test_identifiers.py`，修正会话标识归一与嵌套事件核对）。主负责人已复跑当前证据（详见「测试」「镜像」节）：本机与 Linux 断网只读容器 24/24、镜像内容与平台类型兼容校验、21 个请求号七用途日志冒烟、额外合成测试（非正式单测）均通过。第六阶段已获独立二次复核（`b43d6f9`，无阻断，24/24 通过），主负责人已本地放行；首发标签 `aios-adapter:1.0.0` 已在 Linux 贴至同一已验证镜像（ID 见「测试」节隔离镜像验收，贴标未覆盖既有标签）。现场验收仍未进行，现场真实联调是上线条件；第七阶段独立记录，模拟栈测试文件与生产镜像隔离，其结果不在本 README。首次运行测试失败的原因是当时 `app/` 尚未创建，实现补齐后通过。
+- 状态：契约测试先行、实现随后落库（本文对应 `f29cf67`、`8b732ed`、`b43d6f9`，后者新增 `tests/test_identifiers.py`，修正会话标识归一与嵌套事件核对）。主负责人已复跑当前证据（详见「测试」「镜像」节）：本机与 Linux 断网只读容器 24/24、镜像内容与平台类型兼容校验、21 个请求号七用途日志冒烟、额外合成测试（非正式单测）均通过。第六阶段已获独立二次复核（`b43d6f9`，无阻断，24/24 通过），主负责人已本地放行；首发标签 `aios-adapter:1.0.0` 已在 Linux 贴至同一已验证镜像（ID 见「测试」节隔离镜像验收，贴标未覆盖既有标签）。现场验收仍未进行，现场真实联调是上线条件；第七阶段开发自检（模拟栈）独立记录，模拟栈测试文件与生产镜像隔离，运行方式与已执行结果见文末「第七阶段开发自检（模拟栈）」节。首次运行测试失败的原因是当时 `app/` 尚未创建，实现补齐后通过。
 
 ## 边界
 
@@ -137,3 +137,54 @@ docker save python:3.12-slim-bookworm -o python-3.12-slim-bookworm.tar
 - 已实测（主负责人复跑，详见「测试」节）：离线 Docker 构建与隔离镜像验收（容器内 24/24、镜像内容核对）、平台类型兼容校验、实际容器断网回环 HTTP 冒烟（21 个请求号七用途日志）、额外合成测试（非正式单测）。
 - 未做：现场真实联调（最终上线条件）。
 - 阶段 6 复核与本地放行、首发贴标已完成（见顶部「状态」）；现场验收仍未进行，本地与镜像实测通过不替代现场验收。
+
+## 第七阶段开发自检（模拟栈）
+
+本节只记录开发自检（本机模拟栈）的运行方式与结果，不构成第七阶段放行结论：真实接口联调待现场，独立复核另行记录。
+
+- 前提（Linux amd64 本机）：Docker 和支持 `up --wait` 的 Compose 插件（实测 v5.6.0）；宿主 Python 3.12（脚本仅标准库，勿加 `-O` 运行，脚本要求断言开启）；`openssl` 命令行；已预装本地镜像 `aios-adapter:1.0.0`（脚本核对 `linux/amd64` 与镜像 ID，`mock-aios`/`checks` 容器同样以该镜像为基，全程无需拉取任何镜像）。
+- 无需真实密钥：三把 `TEST_*` 密钥每轮随机生成，TLS 证书由脚本用 OpenSSL 临时签发（1 天有效期，容器仅挂载单个证书文件，CA 私钥留在宿主临时目录）；compose 使用空 env-file，不读仓库 `.env`。
+- 隔离：三个容器只接 internal 网络、不发布端口、根文件系统只读；项目名随机 `aios-check-<hex>`，证书置于临时目录。
+- 运行（适配器仓库根）：
+
+```bash
+python3 tests/run_mock.py
+```
+
+- 正常输出：`RUN <用例>` 与 `Recreating adapter for <场景>` 过程行；每个场景一行 `PASS <场景> expected=(…) actual=(…)`，括号内三元组顺序固定为 换票→建会话→chat，是该场景相对上一状态的增量（冷启动单次 1,1,1、票据有效时 0,1,1；并发单飞 1,N,N；建会话 401 重试 1,2,1；chat 401 不重放 0,1,1；业务拒绝 0,1,0；DNS/证书/拒连 0,0,0）；每个用例末行 `PASS <用例> matched request logs <n>`；最后一行 `PASS temporary stack and certificates removed, production image unchanged <镜像ID>`，退出码 0。
+- 实测：最终脚本（`0107894` 引入，四个模拟栈文件其后未再改动）连续运行两轮全部通过；每轮业务请求日志 39 条按请求 ID 一一对应——矩阵 30、mock 重启 2、并发限额 3、证书/DNS/拒连/恢复各 1；每个 ID 在适配器日志恰好出现一次（`id=… status=… code=…`）且与断言的状态码/错误码一致。
+- `partial` 返回 502 `AIOS_BAD_RESPONSE`。HTTP 传输正常结束，但事件流缺少独立的 `done`。
+- `broken` 返回 502 `AIOS_UNAVAILABLE`。模拟服务在 HTTP 分块传输结束前主动断开，`mock-aios` 日志应出现 `intentional test stream interruption`，`adapter` 日志不得出现 `Traceback`。两种场景都必须只发一次 chat，不交付部分文本。
+- 固定镜像与临时资源：compose 固定 `image: aios-adapter:1.0.0`、`pull_policy: never`，结束时核对镜像 ID 未变；清理执行 `down --volumes --rmi local --remove-orphans` 并断言无残留容器/网络/卷、临时目录已删除。
+- 故障排查：镜像缺失或平台不符——`docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' aios-adapter:1.0.0`，确认 `linux/amd64`，否则先按「测试」节构建并贴标；缺 `docker compose` 插件或宿主 `openssl`/`python3`——补齐；`up --wait` 35 秒超时——查容器状态与日志（注意脱敏）；检查失败只报 `mock_checks.py` 行号，按行号看对应断言。
+- 脱敏反馈只提供场景名、计数、状态码与失败行号。不要外发配置、密钥、票据或原始日志。
+- 负例验证：曾以临时副本把一处预期计数故意改错一次，脚本按预期非零退出且清理通过（仓库内文件未改动）。
+- 边界：模拟栈文件（`tests/run_mock.py`、`tests/mock_checks.py`、`compose.mock.yaml`、`mock_aios/`）不进交付镜像；mock 上游与真实 AIOS 的字段一致性、真实接口联调待现场验证；独立复核另行记录。
+
+### 自动清理失败时
+
+若出现 `FAIL cleanup or image check aios-check-…`，在适配器仓库根目录用 Bash 查询报错中的完整项目名。只检查这一轮测试。
+
+```bash
+project='替换为报错中的完整项目名'
+label="label=com.docker.compose.project=$project"
+docker container ls -aq --filter "$label"
+docker network ls -q --filter "$label"
+docker volume ls -q --filter "$label"
+```
+
+若三项均无输出，检查镜像 ID 是否与运行前一致。若确认存在本次测试的残留资源，在同一个 Bash 会话运行以下命令，再重复上面的三项检查。临时占位值只供 Compose 解析配置，清理无需找回原密钥和证书。
+
+```bash
+(
+  set -eu
+  [[ "$project" =~ ^aios-check-[0-9a-f]{12}$ ]] || exit 1
+  tmp=$(mktemp -d)
+  trap 'rm -f "$tmp/empty.env"; rmdir "$tmp"' EXIT
+  : > "$tmp/empty.env"
+  TEST_CLIENT=unused TEST_CONTROL=unused TEST_SDK=unused TEST_PKI="$tmp" \
+    TEST_ORIGIN=https://mock-aios:8443 TEST_LIMIT=1 \
+    docker compose -p "$project" --env-file "$tmp/empty.env" -f compose.mock.yaml \
+    --profile test down --volumes --rmi local --remove-orphans
+)
+```
