@@ -3,7 +3,7 @@ import unittest
 
 import httpx
 
-from support import BODY, DONE, PATH, TEXT, Site, stream
+from support import BODY, DONE, PATH, Site, stream
 
 
 class Identifiers(unittest.IsolatedAsyncioTestCase):
@@ -37,6 +37,10 @@ class Identifiers(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.json(), {"detail": {"code": "AIOS_BAD_RESPONSE"}})
 
     async def test_stream_id_and_tool_checks(self):
+        # These names have protocol meaning in metadata, but are ordinary user data in text.
+        result = '{"session_id":"other","assistant_id":"other","tool_calls":[],"success":false}'
+        frame = {"type": "text", "data": {"text": result}}
+        text = "event: message.stream\ndata: " + json.dumps(frame) + "\n\n"
         for metadata, expected in [
             ({"assistant_id": None}, 200), ({"assistant_id": ""}, 200),
             ({"assistant_id": False}, 502), ({"session_id": None}, 502),
@@ -48,10 +52,12 @@ class Identifiers(unittest.IsolatedAsyncioTestCase):
             with self.subTest(metadata=metadata):
                 site = Site()
                 event = "event: metadata\ndata: " + json.dumps(metadata) + "\n\n"
-                site.fixed("chat", stream(TEXT + event + DONE))
+                site.fixed("chat", stream(text + event + DONE))
                 async with site.client() as client:
                     response = await client.post(PATH, json=BODY)
                 self.assertEqual(site.count("chat"), 1)
                 self.assertEqual(response.status_code, expected)
                 if expected == 502:
                     self.assertEqual(response.json(), {"detail": {"code": "AIOS_BAD_RESPONSE"}})
+                else:
+                    self.assertEqual(response.json()["choices"][0]["message"]["content"], result)
