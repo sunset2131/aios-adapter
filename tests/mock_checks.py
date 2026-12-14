@@ -17,19 +17,26 @@ OK = (200, "OK")
 BAD = (502, "AIOS_BAD_RESPONSE")
 DOWN = (502, "AIOS_UNAVAILABLE")
 TRACE = []
+PURPOSES = ("classification", "extract", "scoring", "asset_summary", "milestone_summary",
+            "handover_prefill", "probe")
 
 
 async def control(mode=None):
     r = await client.post(MOCK + "/control", headers=CONTROL, json={"mode": mode})
     assert r.status_code == 200
     state = r.json()
+    assert set(state) == {"boot", "epoch", "active", "invalid", "exchange", "conversations",
+                          "chat", "consumed", "stale", "markers"}
+    assert re.fullmatch("[0-9a-f]{16}", state["boot"])
+    assert all(marker in ("A", "B") for marker in state["markers"])
+    assert all(type(state[k]) is int and state[k] >= 0 for k in state.keys() - {"boot", "markers"})
     assert state["invalid"] == 0
     return state
 
 
-async def ask(marker="A", expect=OK, *, budget=7000, invalid=None):
+async def ask(marker="A", expect=OK, *, budget=7000, invalid=None, purpose="scoring"):
     headers = {"Authorization": "Bearer " + ("mock-wrong" if invalid == "key" else KEY),
-               "X-AI-Purpose": "scoring", "X-Timeout-Ms": str(budget), "Cookie": "caller=mock-inbound"}
+               "X-AI-Purpose": purpose, "X-Timeout-Ms": str(budget), "Cookie": "caller=mock-inbound"}
     body = {"model": "aios", "stream": False, "messages": [
         {"role": "user", "content": "mock-material-" + marker}]}
     if invalid == "target":
@@ -38,7 +45,12 @@ async def ask(marker="A", expect=OK, *, budget=7000, invalid=None):
         body["messages"][0]["content"] = "X" * (2 * 1024 * 1024)
     elif invalid == "control":
         body["scenario"] = "reject"
-    r = await client.post(ADAPTER + PATH, headers=headers, json=body)
+    elif invalid == "encoding":
+        headers["Content-Encoding"] = "identity"
+    elif invalid == "purpose":
+        headers["X-AI-Purpose"] = "unsupported"
+    url = ADAPTER + PATH + ("?scenario=hold" if invalid == "query" else "")
+    r = await client.post(url, headers=headers, json=body)
     rid = r.headers["x-request-id"]
     assert re.fullmatch("[a-f0-9]{32}", rid)
     assert "set-cookie" not in r.headers and r.headers["cache-control"] == "no-store"
@@ -66,7 +78,7 @@ async def finish(name, before, expected):
     assert before["boot"] == after["boot"] and before["epoch"] == after["epoch"]
     observed = tuple(after[k] - before[k] for k in ("exchange", "conversations", "chat"))
     assert expected == observed, f"{name}: expected {expected}, observed {observed}"
-    print(f"PASS {name} expected={expected} actual={observed}")
+    print(f"PASS {name} expected={expected} actual={observed} status={TRACE[-1][1]}")
     return after
 
 
@@ -84,6 +96,8 @@ async def concurrent(limit):
             tasks.append(asyncio.create_task(ask("B")))
             blocked = await wait_state("active", 2)
             assert sorted(blocked["markers"]) == ["A", "B"]
+            await asyncio.wait_for(asyncio.gather(
+                ask("A", (429, "ADAPTER_BUSY")), ask("B", (429, "ADAPTER_BUSY"))), 2)
         else:
             snapshot = await wait_state("active", 1)
             await asyncio.wait_for(ask("B", (429, "ADAPTER_BUSY")), 2)
@@ -101,18 +115,32 @@ async def concurrent(limit):
 async def main(case):
     before = await control("normal")
     for endpoint in ("live", "ready"):
-        assert (await client.get(ADAPTER + "/health/" + endpoint)).status_code == 200
+        r = await client.get(ADAPTER + "/health/" + endpoint)
+        assert r.status_code == 200
+        TRACE.append([r.headers["x-request-id"], 200, "OK"])
+    await finish("health", before, (0, 0, 0))
     if case == "matrix":
+        assert all(before[k] == 0 for k in ("exchange", "conversations", "chat", "consumed"))
         assert (await client.post(MOCK + "/control", json={"mode": "reject"})).status_code == 403
         for name, error in [("key", (401, "INTERNAL_AUTH")), ("target", (400, "INVALID_REQUEST")),
+                            ("query", (400, "INVALID_REQUEST")), ("purpose", (400, "INVALID_REQUEST")),
+                            ("encoding", (400, "INVALID_REQUEST")),
                             ("control", (400, "INVALID_REQUEST")), ("large", (413, "REQUEST_TOO_LARGE"))]:
+            before = await control()
             await ask(expect=error, invalid=name)
-        await finish("zero-outbound", before, (0, 0, 0))
+            await finish(name, before, (0, 0, 0))
         await concurrent(2)
         await single("conversation401", OK, (1, 2, 1))
         await single("chat401", (502, "AIOS_ACCESS_DENIED"), (0, 1, 1))
+        await single("exchange503", DOWN, (1, 0, 0))
+        for _ in range(2):
+            await single("nottl", OK, (1, 1, 1))
         await single("normal", OK, (1, 1, 1))
+        for purpose in PURPOSES:
+            await single("normal", OK, (0, 1, 1), purpose=purpose)
+        await single("afterdone", OK, (0, 1, 1), budget=2500)
         for mode, err in [("partial", BAD), ("broken", DOWN), ("error", BAD), ("tool", BAD), ("mismatch", BAD),
+                          ("assistant", BAD),
                           ("redirect", BAD), ("rate", (429, "AIOS_RATE_LIMITED")),
                           ("unavailable", DOWN), ("heartbeat", (504, "BUDGET_EXHAUSTED"))]:
             await single(mode, err, (0, 1, 1), budget=1200 if mode == "heartbeat" else 7000)
@@ -143,4 +171,6 @@ async def run():
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("assertions must be enabled")
     asyncio.run(run())
