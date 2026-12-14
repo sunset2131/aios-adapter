@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.env*
+.venv/
+wheels/*.whl
+.pytest_cache/
+*.pem
+*.key
+*.crt
+*.tar
